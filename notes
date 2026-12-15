@@ -1,0 +1,54 @@
+2. batch_notes(): notes batches now fit in num_ctx
+
+Replace these two lines:
+
+        batches = [records[i:i + rc.records_per_batch]
+                   for i in range(0, len(records), rc.records_per_batch)]
+
+with:
+
+        # Batches hold at most records_per_batch records AND must leave room in num_ctx
+        # for the answer (num_predict_notes); long gists make a batch smaller.
+        room = llm.num_ctx - llm.num_predict_notes - est_tokens(NOTES_PROMPT) - PROMPT_OVERHEAD_TOKENS
+        batches: List[List[Dict]] = []
+        cur, cur_tok = [], 0
+        for r in records:
+            t = est_tokens(record_line(r, rc.gist_max_chars)) + 2
+            if cur and (len(cur) >= rc.records_per_batch or cur_tok + t > room):
+                batches.append(cur)
+                cur, cur_tok = [], 0
+            cur.append(r)
+            cur_tok += t
+        if cur:
+            batches.append(cur)
+
+3. _parse_notes(): keep the complete notes from a cut-off answer
+
+Add these lines right after except (json.JSONDecodeError, AttributeError, TypeError):, before the existing log.warning("notes batch returned non-JSON..."):
+
+            # Answer cut short by num_predict: keep every complete {"ref", "point"} object.
+            found = re.findall(r'\{\s*"ref"\s*:\s*"((?:[^"\\]|\\.)*)"\s*,\s*'
+                               r'"point"\s*:\s*"((?:[^"\\]|\\.)*)"\s*\}', raw or "")
+            if found:
+                log.warning("notes batch JSON was cut short; kept %d complete notes", len(found))
+                return [note(json.loads(f'"{r}"'), json.loads(f'"{p}"')) for r, p in found]
+
+4. fit_notes(): compress each chunk of notes only once
+
+Add this line right after text = "\n".join(lines):
+
+        cache = self.__dict__.setdefault("_compress_cache", {})   # same notes -> same merge, one call
+
+Then replace the merged = [self.gen(...) for c in chunks] block with:
+
+            merged = []
+            for c in chunks:
+                key = ("\n".join(c), target_lines)
+                if key not in cache:
+                    cache[key] = self.gen(COMPRESS_PROMPT.format(notes=key[0], max_lines=target_lines),
+                                          temperature=self.s.llm.temperature_notes,
+                                          num_predict=self.s.llm.num_predict_notes,
+                                          model=self.s.llm.model_notes).strip()
+                merged.append(cache[key])
+
+json and re are already imported in that file, so you don't need to add any imports.
