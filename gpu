@@ -1,0 +1,13 @@
+Checking the A400's memory size and how Ollama picks a GPU. I'll reply shortly.
+
+The 26b model is loading correctly, but it can't fit on the A400. The RTX A400 has only 4 GB of video memory, and gemma4:26b needs about 13.7 GB. The "16 GB" on that PC is system RAM, not GPU memory, and I'd been assuming a 16 GB GPU until now. Ollama therefore placed the model on the Intel integrated graphics (via Vulkan) and the CPU. The "96% on GPU" in the smoke test was the Intel chip, which shares system RAM.
+
+Nothing in our code can change this, because Ollama decides where the model runs. Here's what to check on that PC:
+
+Run nvidia-smi in a terminal. If it doesn't list the A400 with 4096 MiB, the NVIDIA driver isn't installed, and Ollama can't use the card at all.
+Run ollama ps while a report is generating. The PROCESSOR column shows the CPU/GPU split.
+To stop Ollama using the Intel graphics, add a Windows environment variable OLLAMA_VULKAN=0, then quit Ollama from the tray and start it again. With 26b, about 3.5 GB would then go on the A400 and the rest on the CPU. That should help mostly with reading the long prompts, and only a little with writing.
+
+For real speed, the model needs to fit in 4 GB. gemma4:26b never will. It would be worth testing gemma4:e4b or e2b with num_ctx: 8192. Run ollama ps to see whether it shows "100% GPU", and compare the report quality with 26b. Set it with model_report and model_notes in config.yaml.
+
+The changes we made reduce the number of calls but not the tokens per second, so the run time doesn't shrink much on this hardware. If you send the new smoke-test numbers, I can tell you which setting would save the most time.
