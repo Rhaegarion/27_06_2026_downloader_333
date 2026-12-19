@@ -1,0 +1,128 @@
+commit 30ab0690a97f193d6259c4f446d5c7b35518a2b2
+Author: Claude <noreply@anthropic.com>
+Date:   Thu Dec 17 13:55:15 2026 +0000
+
+    Share one compressed digest of the notes across sections (far fewer compress calls)
+    
+    Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+    Claude-Session: https://claude.ai/code/session_01DiZ4BdjgX5X73oKE39nMR1
+
+diff --git a/backend/services/report_pipeline.py b/backend/services/report_pipeline.py
+index f9e396e..dfe8202 100644
+--- a/backend/services/report_pipeline.py
++++ b/backend/services/report_pipeline.py
+@@ -442,13 +442,16 @@ class StagedReportGenerator:
+         """Compress notes hierarchically until they fit the evidence budget."""
+         text = "\n".join(lines)
+         cache = self.__dict__.setdefault("_compress_cache", {})   # same notes -> same merge, one call
++        # Chunk size does not depend on the section, so the same notes give the same chunks
++        # (cache hits), and is small enough that a half-length merge fits num_predict_notes.
++        chunk_tok = min(budget, self._chunk_tokens())
+         rounds = 0
+         while est_tokens(text) > budget and rounds < 4:
+             rounds += 1
+             chunks, cur, cur_tok = [], [], 0
+             for ln in text.splitlines():
+                 t = est_tokens(ln)
+-                if cur and cur_tok + t > budget:
++                if cur and cur_tok + t > chunk_tok:
+                     chunks.append(cur)
+                     cur, cur_tok = [], 0
+                 cur.append(ln)
+@@ -471,6 +474,69 @@ class StagedReportGenerator:
+             text = text[: int(budget * CHARS_PER_TOKEN)]
+         return text
+ 
++    def _chunk_tokens(self) -> int:
++        return max(800, int(self.s.llm.num_predict_notes * 1.6))
++
++    def _digest(self, notes: List[Dict]) -> List[tuple]:
++        """Compress ALL notes once, in date order, in fixed chunks; each merged chunk keeps
++        the formats of the notes in it. Built on first need and shared by every section."""
++        if getattr(self, "_digest_cache", None) is not None:
++            return self._digest_cache
++        ordered = sorted(notes, key=lambda n: n.get("date", ""))
++        chunks, cur, cur_tok = [], [], 0
++        for n in ordered:
++            t = est_tokens(self.note_line(n))
++            if cur and cur_tok + t > self._chunk_tokens():
++                chunks.append(cur)
++                cur, cur_tok = [], 0
++            cur.append(n)
++            cur_tok += t
++        if cur:
++            chunks.append(cur)
++        out = []
++        for i, c in enumerate(chunks):
++            self.progress("compress", i, len(chunks))
++            text = self.gen(COMPRESS_PROMPT.format(notes="\n".join(self.note_line(n) for n in c),
++                                                   max_lines=max(5, len(c) // 2)),
++                            temperature=self.s.llm.temperature_notes,
++                            num_predict=self.s.llm.num_predict_notes,
++                            model=self.s.llm.model_notes).strip()
++            out.append((text, {f for n in c for f in (n.get("formats") or [])}))
++        # Still too long for a section prompt? Merge neighbouring chunks again (keeps formats),
++        # so later sections take their evidence straight from the digest with no more calls.
++        target = int(self.s.llm.num_ctx * 0.4)
++        rounds = 0
++        while len(out) > 1 and est_tokens("\n".join(t for t, _ in out)) > target and rounds < 3:
++            rounds += 1
++            pairs = [out[i:i + 2] for i in range(0, len(out), 2)]
++            out = []
++            for i, pr in enumerate(pairs):
++                self.progress("compress", i, len(pairs))
++                joined = "\n".join(t for t, _ in pr)
++                keep = max(5, int(len(joined.splitlines()) * target / est_tokens(joined) / len(pairs)))
++                text = self.gen(COMPRESS_PROMPT.format(notes=joined, max_lines=keep),
++                                temperature=self.s.llm.temperature_notes,
++                                num_predict=self.s.llm.num_predict_notes,
++                                model=self.s.llm.model_notes).strip()
++                out.append((text, set().union(*(f for _, f in pr))))
++        self._digest_cache = out
++        return out
++
++    def evidence_for(self, section: Dict, notes: List[Dict], budget: int,
++                     prefix: Optional[List[str]] = None) -> str:
++        """The section's own notes if they fit; otherwise the shared digest (only the
++        chunks that touch the section's formats), compressed further only if needed."""
++        prefix = prefix or []
++        lines = prefix + self.notes_for_section(section, notes)
++        if est_tokens("\n".join(lines)) <= budget:
++            return "\n".join(lines)
++        digest = self._digest(notes)
++        fmts = set(section.get("formats") or [])
++        parts = [t for t, f in digest if fmts & f] if fmts else []
++        if not parts:
++            parts = [t for t, _ in digest]
++        return self.fit_notes(prefix + "\n".join(parts).splitlines(), budget)
++
+     def notes_for_section(self, section: Dict, notes: List[Dict]) -> List[str]:
+         fmts = set(section.get("formats") or [])
+         if fmts:
+@@ -519,6 +585,7 @@ class StagedReportGenerator:
+         plan = plan or self.plan(records, target)
+         facts = plan["facts"]
+         report_type, emphasis = plan["primary_title"], plan["emphasis"]
++        self._digest_cache, self._compress_cache = None, {}   # fresh for every report
+         notes = self.batch_notes(records, target)
+         profile = f"TARGET PROFILE (OSINT):\n{target_profile.strip()}\n" if target_profile else ""
+         system = self.s.report.standards
+@@ -533,15 +600,14 @@ class StagedReportGenerator:
+             self.progress("sections", i, total)
+             full = sec["title"] in ("KEY PERSONS", "NETWORK LINKAGE ASSESSMENT") or sec["kind"] == "closing"
+             f_text = facts_text(facts, full=full)
+-            lines = self.notes_for_section(sec, notes)
+-            if sec["kind"] == "closing":
+-                lines = ["Findings of earlier sections:"] + summaries + ["", "Evidence:"] + lines
++            prefix = (["Findings of earlier sections:"] + summaries + ["", "Evidence:"]
++                      if sec["kind"] == "closing" else [])
+             npred = self._num_predict(sec)
+             fixed = SECTION_PROMPT.format(report_type=report_type, emphasis=emphasis, target=target,
+                                           facts=f_text, profile=profile,
+                                           running="\n".join(summaries[-4:]) or "(none yet)",
+                                           notes="", title=sec["title"], guidance=sec["guidance"])
+-            evidence = self.fit_notes(lines, self._budget(npred, fixed))
++            evidence = self.evidence_for(sec, notes, self._budget(npred, fixed), prefix)
+             prompt = SECTION_PROMPT.format(report_type=report_type, emphasis=emphasis, target=target,
+                                            facts=f_text, profile=profile,
+                                            running="\n".join(summaries[-4:]) or "(none yet)",
