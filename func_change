@@ -1,0 +1,28 @@
+@staticmethod
+    def verify_citations(text: str, records: Sequence[Dict]) -> List[str]:
+        """References in [ ] that look like record refs but match no record."""
+        def norm(s):   # 'WAN CEC-KOL 0682/05' == 'WAN CEC-KOL 682/5' (leading zeros ignored)
+            return re.sub(r"(?<!\d)0+(?=\d)", "", re.sub(r"\s+", "", s).upper())
+        known = {norm(cite_id(r)) for r in records}
+        known |= {norm(f"WAN {r.get('wan_no')}") for r in records if r.get("wan_no")}
+        known |= {norm(str(r.get("wan_no"))) for r in records if r.get("wan_no")}
+        bad = set()
+        for group in re.findall(r"\[([^\[\]]{1,300})\]", text):
+            items = []
+            for c in re.split(r";\s*", group):
+                # 'WAN CEC-KOL 524/2, 519/2, 620/8' -> three refs with the same prefix
+                parts = [x.strip() for x in c.split(",") if x.strip()]
+                if parts and re.match(r"(?i)^wan\b", parts[0]):
+                    m = re.match(r"(.*\s)\S+$", parts[0])
+                    prefix = m.group(1) if m else ""
+                    items += [parts[0]] + [x if re.match(r"(?i)^(wan|ev)\b", x) else prefix + x
+                                           for x in parts[1:]]
+                else:
+                    items.append(c.strip())
+            for c in items:
+                if not re.match(r"(?i)^(wan|ev)\b", c):
+                    continue
+                c = re.sub(r"(?i)\s*\+\d+\s*more$", "", c)
+                if norm(c) not in known:
+                    bad.add(c)
+        return sorted(bad)
